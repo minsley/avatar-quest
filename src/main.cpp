@@ -337,20 +337,24 @@ class AvatarHandApp : public OVRFW::XrApp {
 
         // Create debug panel — floating 1.5m ahead, slightly below eye level.
         // Each element at a different Z to avoid z-fighting between panels.
-        statusLabel_ = ui_.AddLabel(
-            "Status: CONNECTED", {0.0f, 1.25f, -1.495f}, {400.0f, 50.0f});
-        statusLabel_->SetSurfaceColor(0, {0.0f, 0.4f, 0.0f, 1.0f});
+        serverLabel_ = ui_.AddLabel(
+            "Server: CONNECTED", {0.0f, 1.25f, -1.495f}, {400.0f, 50.0f});
+        serverLabel_->SetSurfaceColor(0, {0.0f, 0.2f, 0.6f, 1.0f});
 
         valuesLabel_ = ui_.AddLabel(
             "Hand  Robot\n...", {0.0f, 0.90f, -1.500f}, {400.0f, 280.0f});
 
-        hintLabel_ = ui_.AddLabel(
-            "Left hand: pinch button to toggle",
-            {0.0f, 0.55f, -1.495f}, {400.0f, 40.0f});
+        controlLabel_ = ui_.AddLabel(
+            "Control: ACTIVE", {0.0f, 0.55f, -1.495f}, {400.0f, 50.0f});
+        controlLabel_->SetSurfaceColor(0, {0.0f, 0.4f, 0.0f, 1.0f});
 
-        connectToggle_ = ui_.AddToggleButton(
-            "CONNECTED", "DISCONNECTED", &connected_,
-            {0.0f, 0.42f, -1.490f}, {300.0f, 60.0f});
+        hintLabel_ = ui_.AddLabel(
+            "Left hand: menu button to toggle",
+            {0.0f, 0.42f, -1.495f}, {400.0f, 40.0f});
+
+        controlToggle_ = ui_.AddToggleButton(
+            "ACTIVE", "INACTIVE", &controlActive_,
+            {0.0f, 0.30f, -1.490f}, {300.0f, 60.0f});
 
         // Open UDP socket
         sock_ = socket(AF_INET, SOCK_DGRAM, 0);
@@ -370,9 +374,9 @@ class AvatarHandApp : public OVRFW::XrApp {
     }
 
     void Update(const OVRFW::ovrApplFrameIn& in) override {
-        // Menu button toggles connection
+        // Menu button toggles control active/inactive
         if (in.Clicked(OVRFW::ovrApplFrameIn::kButtonMenu)) {
-            connected_ = !connected_;
+            controlActive_ = !controlActive_;
         }
 
         // Update UI
@@ -482,8 +486,23 @@ class AvatarHandApp : public OVRFW::XrApp {
             hzAccum_ = 0.0f;
         }
 
-        if (statusLabel_) {
-            statusLabel_->SetText(connected_ ? "Status: CONNECTED" : "Status: DISCONNECTED");
+        if (serverLabel_) {
+            if (sock_ >= 0) {
+                serverLabel_->SetText("Server: CONNECTED");
+                serverLabel_->SetSurfaceColor(0, {0.0f, 0.2f, 0.6f, 1.0f});
+            } else {
+                serverLabel_->SetText("Server: DISCONNECTED");
+                serverLabel_->SetSurfaceColor(0, {0.5f, 0.0f, 0.0f, 1.0f});
+            }
+        }
+        if (controlLabel_) {
+            if (controlActive_) {
+                controlLabel_->SetText("Control: ACTIVE");
+                controlLabel_->SetSurfaceColor(0, {0.0f, 0.4f, 0.0f, 1.0f});
+            } else {
+                controlLabel_->SetText("Control: INACTIVE");
+                controlLabel_->SetSurfaceColor(0, {0.5f, 0.0f, 0.0f, 1.0f});
+            }
         }
 
         if (valuesLabel_) {
@@ -514,8 +533,8 @@ class AvatarHandApp : public OVRFW::XrApp {
         }
         sendAccum_ = 0.0f;
 
-        // Only send when connected
-        if (!connected_) {
+        // Only send when control is active
+        if (!controlActive_) {
             return;
         }
 
@@ -618,11 +637,12 @@ class AvatarHandApp : public OVRFW::XrApp {
 
     // TinyUI + debug panel
     OVRFW::TinyUI ui_;
-    OVRFW::VRMenuObject* statusLabel_ = nullptr;
+    OVRFW::VRMenuObject* serverLabel_ = nullptr;
     OVRFW::VRMenuObject* valuesLabel_ = nullptr;
+    OVRFW::VRMenuObject* controlLabel_ = nullptr;
     OVRFW::VRMenuObject* hintLabel_ = nullptr;
-    OVRFW::VRMenuObject* connectToggle_ = nullptr;
-    bool connected_ = true;
+    OVRFW::VRMenuObject* controlToggle_ = nullptr;
+    bool controlActive_ = true;
     bool lastPinchL_ = false;
     bool lastPinchR_ = false;
 
