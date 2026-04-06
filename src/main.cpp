@@ -14,13 +14,10 @@
 #include <unistd.h>
 
 #include "XrApp.h"
-
-#define TAG "AvatarHand"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+#include "Misc/Log.h"
 
 // ---- Configuration ----
-static constexpr const char* ESP32_IP = "192.168.1.42";
+static constexpr const char* ESP32_IP = "192.168.4.1";
 static constexpr int ESP32_PORT = 8266;
 static constexpr float SEND_INTERVAL_SEC = 1.0f / 60.0f;
 
@@ -147,6 +144,8 @@ class AvatarHandApp : public OVRFW::XrApp {
     }
 
     bool AppInit(const xrJava* context) override {
+        ALOG("AvatarHand: AppInit starting");
+
         // Hand tracking function pointers
         xrGetInstanceProcAddr(
             GetInstance(), "xrCreateHandTrackerEXT",
@@ -178,13 +177,17 @@ class AvatarHandApp : public OVRFW::XrApp {
             GetInstance(), "xrPassthroughLayerResumeFB",
             (PFN_xrVoidFunction*)&xrPassthroughLayerResumeFB_);
 
+        ALOG("AvatarHand: Extension fn ptrs: handCreate=%p handLocate=%p passCreate=%p",
+             (void*)xrCreateHandTrackerEXT_, (void*)xrLocateHandJointsEXT_,
+             (void*)xrCreatePassthroughFB_);
+
         if (!xrCreateHandTrackerEXT_ || !xrLocateHandJointsEXT_) {
-            LOGW("Hand tracking extension not available");
+            ALOGE("AvatarHand: Hand tracking extension not available");
             return false;
         }
 
         if (!xrCreatePassthroughFB_) {
-            LOGW("Passthrough extension not available");
+            ALOGE("AvatarHand: Passthrough extension not available");
             return false;
         }
 
@@ -193,18 +196,21 @@ class AvatarHandApp : public OVRFW::XrApp {
             XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
         XrSystemProperties systemProps{XR_TYPE_SYSTEM_PROPERTIES};
         systemProps.next = &handTrackingProps;
-        xrGetSystemProperties(GetInstance(), GetSystemId(), &systemProps);
+        XrResult r = xrGetSystemProperties(GetInstance(), GetSystemId(), &systemProps);
+        ALOG("AvatarHand: xrGetSystemProperties result=%d supportsHand=%d",
+             (int)r, (int)handTrackingProps.supportsHandTracking);
 
         if (!handTrackingProps.supportsHandTracking) {
-            LOGW("System does not support hand tracking");
+            ALOGE("AvatarHand: System does not support hand tracking");
             return false;
         }
 
-        LOGI("Hand tracking supported, init complete");
+        ALOG("AvatarHand: AppInit complete - hand tracking supported");
         return true;
     }
 
     bool SessionInit() override {
+        ALOG("AvatarHand: SessionInit starting");
         CurrentSpace = LocalSpace;
 
         // Create right hand tracker
@@ -213,8 +219,10 @@ class AvatarHandApp : public OVRFW::XrApp {
         createInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
 
         XrResult result = xrCreateHandTrackerEXT_(GetSession(), &createInfo, &handTracker_);
+        ALOG("AvatarHand: xrCreateHandTrackerEXT result=%d tracker=%p",
+             (int)result, (void*)handTracker_);
         if (XR_FAILED(result)) {
-            LOGW("Failed to create hand tracker: %d", result);
+            ALOGE("AvatarHand: Failed to create hand tracker: %d", (int)result);
             return false;
         }
 
@@ -222,8 +230,9 @@ class AvatarHandApp : public OVRFW::XrApp {
         XrPassthroughCreateInfoFB ptCreateInfo{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
         ptCreateInfo.flags = 0;
         result = xrCreatePassthroughFB_(GetSession(), &ptCreateInfo, &passthrough_);
+        ALOG("AvatarHand: xrCreatePassthroughFB result=%d", (int)result);
         if (XR_FAILED(result)) {
-            LOGW("Failed to create passthrough: %d", result);
+            ALOGE("AvatarHand: Failed to create passthrough: %d", (int)result);
             return false;
         }
         xrPassthroughStartFB_(passthrough_);
@@ -234,8 +243,9 @@ class AvatarHandApp : public OVRFW::XrApp {
         layerCreateInfo.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
         layerCreateInfo.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
         result = xrCreatePassthroughLayerFB_(GetSession(), &layerCreateInfo, &passthroughLayer_);
+        ALOG("AvatarHand: xrCreatePassthroughLayerFB result=%d", (int)result);
         if (XR_FAILED(result)) {
-            LOGW("Failed to create passthrough layer: %d", result);
+            ALOGE("AvatarHand: Failed to create passthrough layer: %d", (int)result);
             return false;
         }
         xrPassthroughLayerResumeFB_(passthroughLayer_);
@@ -243,7 +253,7 @@ class AvatarHandApp : public OVRFW::XrApp {
         // Open UDP socket
         sock_ = socket(AF_INET, SOCK_DGRAM, 0);
         if (sock_ < 0) {
-            LOGW("Failed to create UDP socket");
+            ALOGE("AvatarHand: Failed to create UDP socket: %s", strerror(errno));
             return false;
         }
 
@@ -252,11 +262,16 @@ class AvatarHandApp : public OVRFW::XrApp {
         destAddr_.sin_port = htons(ESP32_PORT);
         inet_pton(AF_INET, ESP32_IP, &destAddr_.sin_addr);
 
-        LOGI("Session init complete, streaming to %s:%d", ESP32_IP, ESP32_PORT);
+        ALOG("AvatarHand: SessionInit complete, streaming to %s:%d (sock=%d)",
+             ESP32_IP, ESP32_PORT, sock_);
         return true;
     }
 
     void Update(const OVRFW::ovrApplFrameIn& in) override {
+        if (handTracker_ == XR_NULL_HANDLE) {
+            return;
+        }
+
         XrSpace currentSpace = GetCurrentSpace();
         XrTime displayTime = ToXrTime(in.PredictedDisplayTime);
 
@@ -271,6 +286,15 @@ class AvatarHandApp : public OVRFW::XrApp {
         locateInfo.time = displayTime;
 
         XrResult result = xrLocateHandJointsEXT_(handTracker_, &locateInfo, &locations);
+
+        // Log diagnostics periodically (every ~2 seconds)
+        diagAccum_ += in.DeltaSeconds;
+        if (diagAccum_ >= 2.0f) {
+            diagAccum_ = 0.0f;
+            ALOG("AvatarHand: locate result=%d active=%d packets_sent=%u",
+                 (int)result, (int)locations.isActive, packetsSent_);
+        }
+
         if (XR_FAILED(result) || !locations.isActive) {
             return;
         }
@@ -311,6 +335,7 @@ class AvatarHandApp : public OVRFW::XrApp {
         if (sock_ >= 0) {
             sendto(sock_, packet, sizeof(packet), 0,
                    (struct sockaddr*)&destAddr_, sizeof(destAddr_));
+            packetsSent_++;
         }
     }
 
@@ -352,7 +377,7 @@ class AvatarHandApp : public OVRFW::XrApp {
             sock_ = -1;
         }
 
-        LOGI("Session ended, resources cleaned up");
+        ALOG("AvatarHand: Session ended, %u packets sent total", packetsSent_);
     }
 
    private:
@@ -377,6 +402,10 @@ class AvatarHandApp : public OVRFW::XrApp {
     struct sockaddr_in destAddr_{};
     uint8_t seq_ = 0;
     float sendAccum_ = 0.0f;
+
+    // Diagnostics
+    float diagAccum_ = 0.0f;
+    uint32_t packetsSent_ = 0;
 };
 
 ENTRY_POINT(AvatarHandApp)
