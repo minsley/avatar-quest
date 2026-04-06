@@ -64,14 +64,29 @@ Launch "Avatar Hand" from the Quest app library (under "Unknown Sources").
 
 ## How It Works
 
-1. App starts in passthrough mode (no virtual content)
+1. App starts in passthrough mode with a teal hand mesh overlay on the right hand
 2. OpenXR hand tracking provides 26 joint positions for each hand
 3. Finger curl is computed from bone angles at each joint:
    - 4-bone fingers (index/middle/ring/pinky): average of MCP, PIP, DIP angles
    - Thumb (3-bone): average of 2 joint angles
-   - Wrist: roll extracted from wrist joint quaternion
-4. Values normalized to 0-255 and packed into 9-byte UDP packets
-5. Packets sent at ~60Hz to the ESP32, which drives the servos
+   - Wrist pronation/supination: palm normal projected onto XY plane
+     - Palm down (pronated) = 0, palm left (neutral) = 128, palm up (supinated) = 255
+4. Curl values scaled by 1.4x so the robot reaches full close at ~70% human fist
+5. Values normalized to 0-255 and packed into 9-byte UDP packets
+6. Packets sent at ~60Hz to the ESP32, which drives the servos
+
+## Controls
+
+- **Menu button** (or left hand palm-up pinch gesture): toggle control active/inactive
+  - Active: UDP packets stream to the ESP32
+  - Inactive: tracking continues but no packets are sent
+
+## Debug Panel
+
+A floating panel appears 1.5m ahead showing:
+- **Server** (blue/red): UDP socket connection status
+- **Values**: live finger curl values — raw hand vs scaled robot, packet count and Hz
+- **Control** (green/red): whether commands are being sent to the ESP32
 
 ## Packet Format
 
