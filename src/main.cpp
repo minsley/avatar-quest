@@ -136,11 +136,13 @@ static float wristRoll(const XrHandJointLocationEXT* joints) {
     const XrQuaternionf& q = joints[XR_HAND_JOINT_WRIST_EXT].pose.orientation;
     Vec3 palmNormal = quatRotate(q, {0.0f, 1.0f, 0.0f});
     // Project palm normal onto XY plane to measure pronation angle.
-    // atan2(-x, y) gives: palm-up (0,1,0)=0, palm-left (-1,0,0)=π/2, palm-down (0,-1,0)=π
+    // OpenXR wrist Y-axis points toward back of hand, so palmNormal is
+    // inverted vs anatomical palm direction.
+    // atan2(-x, y): 0 = back-of-hand up (palm down), π = back-of-hand down (palm up)
     float angle = atan2f(-palmNormal.x, palmNormal.y);
-    // Map: 0 (palm up) → 1.0, π/2 (palm left/neutral) → 0.5, π (palm down) → 0.0
+    // Map: 0 (palm down) → 0.0, π/2 (palm left/neutral) → 0.5, π (palm up) → 1.0
     static constexpr float kPi = (float)M_PI;
-    float normalized = 1.0f - angle / kPi;
+    float normalized = angle / kPi;
     return fmaxf(0.0f, fminf(1.0f, normalized));
 }
 
