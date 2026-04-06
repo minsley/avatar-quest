@@ -256,15 +256,6 @@ class AvatarHandApp : public OVRFW::XrApp {
             return false;
         }
 
-        // Create left hand tracker (for UI pinch interaction only)
-        {
-            XrHandTrackerCreateInfoEXT leftInfo{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
-            leftInfo.hand = XR_HAND_LEFT_EXT;
-            leftInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
-            result = xrCreateHandTrackerEXT_(GetSession(), &leftInfo, &leftHandTracker_);
-            ALOG("AvatarHand: left hand tracker result=%d", (int)result);
-        }
-
         // Create passthrough
         XrPassthroughCreateInfoFB ptCreateInfo{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
         ptCreateInfo.flags = 0;
@@ -352,10 +343,6 @@ class AvatarHandApp : public OVRFW::XrApp {
             "Left hand: menu button to toggle",
             {0.0f, 0.42f, -1.495f}, {400.0f, 40.0f});
 
-        controlToggle_ = ui_.AddToggleButton(
-            "ACTIVE", "INACTIVE", &controlActive_,
-            {0.0f, 0.30f, -1.490f}, {300.0f, 60.0f});
-
         // Open UDP socket
         sock_ = socket(AF_INET, SOCK_DGRAM, 0);
         if (sock_ < 0) {
@@ -389,41 +376,9 @@ class AvatarHandApp : public OVRFW::XrApp {
         XrSpace currentSpace = GetCurrentSpace();
         XrTime displayTime = ToXrTime(in.PredictedDisplayTime);
 
-        // Left hand: locate for UI pinch interaction only
-        if (leftHandTracker_ != XR_NULL_HANDLE) {
-            XrHandTrackingAimStateFB leftAim{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
-            leftAim.next = nullptr;
-            XrHandJointLocationEXT leftJoints[XR_HAND_JOINT_COUNT_EXT];
-            XrHandJointLocationsEXT leftLoc{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
-            leftLoc.next = &leftAim;
-            leftLoc.jointCount = XR_HAND_JOINT_COUNT_EXT;
-            leftLoc.jointLocations = leftJoints;
-            XrHandJointsLocateInfoEXT leftInfo{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
-            leftInfo.baseSpace = currentSpace;
-            leftInfo.time = displayTime;
-            XrResult lr = xrLocateHandJointsEXT_(leftHandTracker_, &leftInfo, &leftLoc);
-            if (XR_SUCCEEDED(lr) && leftLoc.isActive) {
-                bool pinch = (leftAim.status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0;
-                OVR::Posef pose;
-                pose.Translation = {leftAim.aimPose.position.x,
-                                    leftAim.aimPose.position.y,
-                                    leftAim.aimPose.position.z};
-                pose.Rotation = {leftAim.aimPose.orientation.x,
-                                 leftAim.aimPose.orientation.y,
-                                 leftAim.aimPose.orientation.z,
-                                 leftAim.aimPose.orientation.w};
-                ui_.AddHitTestRay(pose, pinch && !lastPinchL_, 1);
-                lastPinchL_ = pinch;
-            }
-        }
-
-        // Right hand: locate with aim state for tracking + UI
-        XrHandTrackingAimStateFB aimState{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
-        aimState.next = nullptr;
-
+        // Locate right hand joints
         XrHandJointLocationEXT jointLocations[XR_HAND_JOINT_COUNT_EXT];
         XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
-        locations.next = &aimState;
         locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
         locations.jointLocations = jointLocations;
 
@@ -433,21 +388,7 @@ class AvatarHandApp : public OVRFW::XrApp {
 
         XrResult result = xrLocateHandJointsEXT_(handTracker_, &locateInfo, &locations);
 
-        // Feed right hand aim pose into TinyUI
         if (XR_SUCCEEDED(result) && locations.isActive) {
-            bool pinching = (aimState.status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0;
-            OVR::Posef aimPose;
-            aimPose.Translation = {aimState.aimPose.position.x,
-                                   aimState.aimPose.position.y,
-                                   aimState.aimPose.position.z};
-            aimPose.Rotation = {aimState.aimPose.orientation.x,
-                                aimState.aimPose.orientation.y,
-                                aimState.aimPose.orientation.z,
-                                aimState.aimPose.orientation.w};
-            ui_.AddHitTestRay(aimPose, pinching && !lastPinchR_, 0);
-            lastPinchR_ = pinching;
-
-            // Update hand mesh renderer
             handRenderer_.Update(jointLocations);
         }
 
@@ -588,10 +529,6 @@ class AvatarHandApp : public OVRFW::XrApp {
             xrDestroyHandTrackerEXT_(handTracker_);
             handTracker_ = XR_NULL_HANDLE;
         }
-        if (leftHandTracker_ != XR_NULL_HANDLE && xrDestroyHandTrackerEXT_) {
-            xrDestroyHandTrackerEXT_(leftHandTracker_);
-            leftHandTracker_ = XR_NULL_HANDLE;
-        }
 
         if (passthroughLayer_ != XR_NULL_HANDLE && xrDestroyPassthroughLayerFB_) {
             xrDestroyPassthroughLayerFB_(passthroughLayer_);
@@ -617,8 +554,7 @@ class AvatarHandApp : public OVRFW::XrApp {
     PFN_xrDestroyHandTrackerEXT xrDestroyHandTrackerEXT_ = nullptr;
     PFN_xrLocateHandJointsEXT xrLocateHandJointsEXT_ = nullptr;
     PFN_xrGetHandMeshFB xrGetHandMeshFB_ = nullptr;
-    XrHandTrackerEXT handTracker_ = XR_NULL_HANDLE;  // right hand (tracking + UI)
-    XrHandTrackerEXT leftHandTracker_ = XR_NULL_HANDLE;  // left hand (UI only)
+    XrHandTrackerEXT handTracker_ = XR_NULL_HANDLE;
 
     // Hand mesh storage
     XrHandTrackingMeshFB mesh_{XR_TYPE_HAND_TRACKING_MESH_FB};
@@ -641,10 +577,7 @@ class AvatarHandApp : public OVRFW::XrApp {
     OVRFW::VRMenuObject* valuesLabel_ = nullptr;
     OVRFW::VRMenuObject* controlLabel_ = nullptr;
     OVRFW::VRMenuObject* hintLabel_ = nullptr;
-    OVRFW::VRMenuObject* controlToggle_ = nullptr;
     bool controlActive_ = true;
-    bool lastPinchL_ = false;
-    bool lastPinchR_ = false;
 
     // Passthrough
     PFN_xrCreatePassthroughFB xrCreatePassthroughFB_ = nullptr;
