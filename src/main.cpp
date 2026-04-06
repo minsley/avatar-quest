@@ -2,11 +2,13 @@
 //
 // Reads right-hand finger joint positions via OpenXR hand tracking,
 // computes finger curl values, and streams them as 9-byte UDP packets
-// to the ESP32 servo controller. Passthrough-only (no rendered content).
+// to the ESP32 servo controller. Renders a teal hand mesh overlay and
+// a floating debug panel with live finger values.
 
 #include <openxr/openxr.h>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 #include <android/log.h>
 #include <arpa/inet.h>
@@ -15,11 +17,14 @@
 
 #include "XrApp.h"
 #include "Misc/Log.h"
+#include "Input/HandRenderer.h"
+#include "Input/TinyUI.h"
 
 // ---- Configuration ----
 static constexpr const char* ESP32_IP = "192.168.4.1";
 static constexpr int ESP32_PORT = 8266;
 static constexpr float SEND_INTERVAL_SEC = 1.0f / 60.0f;
+static constexpr float CURL_SCALE = 1.4f; // Scale up so ~70% human curl = 100% robot
 
 // ---- OpenXR hand joint indices (XR_EXT_hand_tracking) ----
 // Thumb:  2=metacarpal 3=proximal 4=distal 5=tip
@@ -109,18 +114,33 @@ static float thumbCurl(const XrHandJointLocationEXT* joints) {
     return fminf(avg / kHalfPi, 1.0f);
 }
 
-// Extract wrist roll (pronation/supination) from wrist quaternion.
-// Maps the roll angle to 0.0 (full CCW) - 0.5 (neutral) - 1.0 (full CW).
+// Rotate a vector by a quaternion: q * v * q^-1
+static Vec3 quatRotate(const XrQuaternionf& q, Vec3 v) {
+    // t = 2 * cross(q.xyz, v)
+    float tx = 2.0f * (q.y * v.z - q.z * v.y);
+    float ty = 2.0f * (q.z * v.x - q.x * v.z);
+    float tz = 2.0f * (q.x * v.y - q.y * v.x);
+    // result = v + q.w * t + cross(q.xyz, t)
+    return {
+        v.x + q.w * tx + (q.y * tz - q.z * ty),
+        v.y + q.w * ty + (q.z * tx - q.x * tz),
+        v.z + q.w * tz + (q.x * ty - q.y * tx),
+    };
+}
+
+// Extract wrist pronation/supination from palm normal direction.
+// Palm normal = wrist local Y-axis rotated into world space.
+// Right hand default: palm facing left (neutral).
+// Maps: palm-down (pronated) = 0, palm-left (neutral) = 0.5, palm-up (supinated) = 1.
 static float wristRoll(const XrHandJointLocationEXT* joints) {
     const XrQuaternionf& q = joints[XR_HAND_JOINT_WRIST_EXT].pose.orientation;
-    // Roll = atan2(2(qw*qz + qx*qy), 1 - 2(qy² + qz²))
-    // This gives the rotation around the forearm axis
-    float sinr = 2.0f * (q.w * q.z + q.x * q.y);
-    float cosr = 1.0f - 2.0f * (q.y * q.y + q.z * q.z);
-    float roll = atan2f(sinr, cosr); // -π to π
-    // Map -π/2..π/2 to 0..1, clamped
-    static constexpr float kHalfPi = (float)M_PI / 2.0f;
-    float normalized = (roll / kHalfPi + 1.0f) * 0.5f;
+    Vec3 palmNormal = quatRotate(q, {0.0f, 1.0f, 0.0f});
+    float angle = atan2f(palmNormal.z, palmNormal.y); // pronation in YZ plane
+    // angle: ~0 = palm up (supinated), ~π/-π = palm down (pronated)
+    // palm left (neutral) ≈ -π/2
+    // Map: -π (palm down) → 0, -π/2 (neutral) → 0.5, 0 (palm up) → 1
+    static constexpr float kPi = (float)M_PI;
+    float normalized = (angle + kPi) / kPi * 0.5f;
     return fmaxf(0.0f, fminf(1.0f, normalized));
 }
 
@@ -139,6 +159,8 @@ class AvatarHandApp : public OVRFW::XrApp {
     std::vector<const char*> GetExtensions() override {
         std::vector<const char*> extensions = XrApp::GetExtensions();
         extensions.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+        extensions.push_back(XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME);
+        extensions.push_back(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
         extensions.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
         return extensions;
     }
@@ -156,6 +178,9 @@ class AvatarHandApp : public OVRFW::XrApp {
         xrGetInstanceProcAddr(
             GetInstance(), "xrLocateHandJointsEXT",
             (PFN_xrVoidFunction*)&xrLocateHandJointsEXT_);
+        xrGetInstanceProcAddr(
+            GetInstance(), "xrGetHandMeshFB",
+            (PFN_xrVoidFunction*)&xrGetHandMeshFB_);
 
         // Passthrough function pointers
         xrGetInstanceProcAddr(
@@ -177,9 +202,9 @@ class AvatarHandApp : public OVRFW::XrApp {
             GetInstance(), "xrPassthroughLayerResumeFB",
             (PFN_xrVoidFunction*)&xrPassthroughLayerResumeFB_);
 
-        ALOG("AvatarHand: Extension fn ptrs: handCreate=%p handLocate=%p passCreate=%p",
+        ALOG("AvatarHand: Extension fn ptrs: handCreate=%p handLocate=%p mesh=%p passCreate=%p",
              (void*)xrCreateHandTrackerEXT_, (void*)xrLocateHandJointsEXT_,
-             (void*)xrCreatePassthroughFB_);
+             (void*)xrGetHandMeshFB_, (void*)xrCreatePassthroughFB_);
 
         if (!xrCreateHandTrackerEXT_ || !xrLocateHandJointsEXT_) {
             ALOGE("AvatarHand: Hand tracking extension not available");
@@ -202,6 +227,11 @@ class AvatarHandApp : public OVRFW::XrApp {
 
         if (!handTrackingProps.supportsHandTracking) {
             ALOGE("AvatarHand: System does not support hand tracking");
+            return false;
+        }
+
+        if (!ui_.Init(context, GetFileSys())) {
+            ALOGE("AvatarHand: TinyUI init failed");
             return false;
         }
 
@@ -250,6 +280,64 @@ class AvatarHandApp : public OVRFW::XrApp {
         }
         xrPassthroughLayerResumeFB_(passthroughLayer_);
 
+        // Fetch hand mesh for rendering (two-pass: get sizes, allocate, get data)
+        if (xrGetHandMeshFB_) {
+            mesh_ = {XR_TYPE_HAND_TRACKING_MESH_FB};
+            mesh_.next = nullptr;
+            mesh_.jointCapacityInput = 0;
+            mesh_.vertexCapacityInput = 0;
+            mesh_.indexCapacityInput = 0;
+            // Pass 1: query sizes
+            result = xrGetHandMeshFB_(handTracker_, &mesh_);
+            if (XR_SUCCEEDED(result)) {
+                mesh_.jointCapacityInput = mesh_.jointCountOutput;
+                mesh_.vertexCapacityInput = mesh_.vertexCountOutput;
+                mesh_.indexCapacityInput = mesh_.indexCountOutput;
+                // Allocate storage
+                meshVertexPositions_.resize(mesh_.vertexCountOutput);
+                meshVertexNormals_.resize(mesh_.vertexCountOutput);
+                meshVertexUVs_.resize(mesh_.vertexCountOutput);
+                meshVertexBlendIndices_.resize(mesh_.vertexCountOutput);
+                meshVertexBlendWeights_.resize(mesh_.vertexCountOutput);
+                meshIndices_.resize(mesh_.indexCountOutput);
+                // Link pointers
+                mesh_.jointBindPoses = meshBindPoses_;
+                mesh_.jointParents = meshParentJoints_;
+                mesh_.jointRadii = meshRadii_;
+                mesh_.vertexPositions = meshVertexPositions_.data();
+                mesh_.vertexNormals = meshVertexNormals_.data();
+                mesh_.vertexUVs = meshVertexUVs_.data();
+                mesh_.vertexBlendIndices = meshVertexBlendIndices_.data();
+                mesh_.vertexBlendWeights = meshVertexBlendWeights_.data();
+                mesh_.indices = meshIndices_.data();
+                // Pass 2: fetch data
+                result = xrGetHandMeshFB_(handTracker_, &mesh_);
+                if (XR_SUCCEEDED(result)) {
+                    handRenderer_.Init(&mesh_, false); // false = right hand
+                    handRenderer_.GlowColor = {0.0f, 0.8f, 0.7f}; // teal
+                    handRenderer_.Confidence = 1.0f;
+                    ALOG("AvatarHand: Hand mesh loaded (%d verts, %d indices)",
+                         mesh_.vertexCountOutput, mesh_.indexCountOutput);
+                } else {
+                    ALOGE("AvatarHand: xrGetHandMeshFB pass 2 failed: %d", (int)result);
+                }
+            } else {
+                ALOGE("AvatarHand: xrGetHandMeshFB pass 1 failed: %d", (int)result);
+            }
+        }
+
+        // Create debug panel — floating 1.5m ahead, slightly below eye level
+        statusLabel_ = ui_.AddLabel(
+            "Status: CONNECTED", {0.0f, 1.0f, -1.5f}, {400.0f, 50.0f});
+        statusLabel_->SetSurfaceColor(0, {0.0f, 0.4f, 0.0f, 1.0f});
+
+        valuesLabel_ = ui_.AddLabel(
+            "Hand  Robot\n...", {0.0f, 0.8f, -1.5f}, {400.0f, 300.0f});
+
+        connectToggle_ = ui_.AddToggleButton(
+            "CONNECTED", "DISCONNECTED", &connected_,
+            {0.0f, 0.55f, -1.5f}, {300.0f, 60.0f});
+
         // Open UDP socket
         sock_ = socket(AF_INET, SOCK_DGRAM, 0);
         if (sock_ < 0) {
@@ -268,6 +356,14 @@ class AvatarHandApp : public OVRFW::XrApp {
     }
 
     void Update(const OVRFW::ovrApplFrameIn& in) override {
+        // Menu button toggles connection
+        if (in.Clicked(OVRFW::ovrApplFrameIn::kButtonMenu)) {
+            connected_ = !connected_;
+        }
+
+        // Update UI
+        ui_.Update(in);
+
         if (handTracker_ == XR_NULL_HANDLE) {
             return;
         }
@@ -275,9 +371,13 @@ class AvatarHandApp : public OVRFW::XrApp {
         XrSpace currentSpace = GetCurrentSpace();
         XrTime displayTime = ToXrTime(in.PredictedDisplayTime);
 
-        // Locate hand joints
+        // Chain aim state into locate call for UI interaction
+        XrHandTrackingAimStateFB aimState{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
+        aimState.next = nullptr;
+
         XrHandJointLocationEXT jointLocations[XR_HAND_JOINT_COUNT_EXT];
         XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+        locations.next = &aimState;
         locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
         locations.jointLocations = jointLocations;
 
@@ -286,6 +386,24 @@ class AvatarHandApp : public OVRFW::XrApp {
         locateInfo.time = displayTime;
 
         XrResult result = xrLocateHandJointsEXT_(handTracker_, &locateInfo, &locations);
+
+        // Feed aim pose into TinyUI for pinch interaction
+        if (XR_SUCCEEDED(result) && locations.isActive) {
+            bool pinching = (aimState.status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0;
+            OVR::Posef aimPose;
+            aimPose.Translation.x = aimState.aimPose.position.x;
+            aimPose.Translation.y = aimState.aimPose.position.y;
+            aimPose.Translation.z = aimState.aimPose.position.z;
+            aimPose.Rotation.x = aimState.aimPose.orientation.x;
+            aimPose.Rotation.y = aimState.aimPose.orientation.y;
+            aimPose.Rotation.z = aimState.aimPose.orientation.z;
+            aimPose.Rotation.w = aimState.aimPose.orientation.w;
+            ui_.AddHitTestRay(aimPose, pinching && !lastPinch_);
+            lastPinch_ = pinching;
+
+            // Update hand mesh renderer
+            handRenderer_.Update(jointLocations);
+        }
 
         // Log diagnostics periodically (every ~2 seconds)
         diagAccum_ += in.DeltaSeconds;
@@ -299,6 +417,60 @@ class AvatarHandApp : public OVRFW::XrApp {
             return;
         }
 
+        // Compute finger curls
+        float thumb = thumbCurl(jointLocations);
+        float index = fingerCurl4(jointLocations, 6);
+        float middle = fingerCurl4(jointLocations, 11);
+        float ring = fingerCurl4(jointLocations, 16);
+        float pinky = fingerCurl4(jointLocations, 21);
+        float wrist = wristRoll(jointLocations);
+
+        // Scale up curls so robot closes fully before human fist is fully closed
+        float thumbScaled = fminf(thumb * CURL_SCALE, 1.0f);
+        float indexScaled = fminf(index * CURL_SCALE, 1.0f);
+        float middleScaled = fminf(middle * CURL_SCALE, 1.0f);
+        float ringScaled = fminf(ring * CURL_SCALE, 1.0f);
+        float pinkyScaled = fminf(pinky * CURL_SCALE, 1.0f);
+
+        // Update debug panel
+        hzAccum_ += in.DeltaSeconds;
+        if (hzAccum_ >= 1.0f) {
+            lastHz_ = packetsSent_ - lastPacketCount_;
+            lastPacketCount_ = packetsSent_;
+            hzAccum_ = 0.0f;
+        }
+
+        if (statusLabel_) {
+            if (connected_) {
+                statusLabel_->SetText("Status: CONNECTED");
+                statusLabel_->SetSurfaceColor(0, {0.0f, 0.4f, 0.0f, 1.0f});
+            } else {
+                statusLabel_->SetText("Status: DISCONNECTED");
+                statusLabel_->SetSurfaceColor(0, {0.5f, 0.0f, 0.0f, 1.0f});
+            }
+        }
+
+        if (valuesLabel_) {
+            char buf[256];
+            snprintf(buf, sizeof(buf),
+                "Packets: %u  %u Hz\n\n"
+                "Hand  Robot\n"
+                "T: %3d -> %3d\n"
+                "I: %3d -> %3d\n"
+                "M: %3d -> %3d\n"
+                "R: %3d -> %3d\n"
+                "P: %3d -> %3d\n"
+                "W: %3d   %3d",
+                packetsSent_, lastHz_,
+                toU8(thumb), toU8(thumbScaled),
+                toU8(index), toU8(indexScaled),
+                toU8(middle), toU8(middleScaled),
+                toU8(ring), toU8(ringScaled),
+                toU8(pinky), toU8(pinkyScaled),
+                toU8(wrist), toU8(wrist));
+            valuesLabel_->SetText(buf);
+        }
+
         // Rate limit UDP sends
         sendAccum_ += in.DeltaSeconds;
         if (sendAccum_ < SEND_INTERVAL_SEC) {
@@ -306,26 +478,22 @@ class AvatarHandApp : public OVRFW::XrApp {
         }
         sendAccum_ = 0.0f;
 
-        // Compute finger curls
-        float thumb = thumbCurl(jointLocations);
-        float index = fingerCurl4(jointLocations, 6);   // index metacarpal = 6
-        float middle = fingerCurl4(jointLocations, 11);  // middle metacarpal = 11
-        float ring = fingerCurl4(jointLocations, 16);    // ring metacarpal = 16
-        float pinky = fingerCurl4(jointLocations, 21);   // pinky metacarpal = 21
-        float wrist = wristRoll(jointLocations);
+        // Only send when connected
+        if (!connected_) {
+            return;
+        }
 
-        // Build and send UDP packet
+        // Build and send UDP packet (using scaled values)
         uint8_t packet[9];
-        packet[0] = 0xAA;           // magic
-        packet[1] = seq_++;         // rolling sequence
-        packet[2] = toU8(thumb);
-        packet[3] = toU8(index);
-        packet[4] = toU8(middle);
-        packet[5] = toU8(ring);
-        packet[6] = toU8(pinky);
+        packet[0] = 0xAA;
+        packet[1] = seq_++;
+        packet[2] = toU8(thumbScaled);
+        packet[3] = toU8(indexScaled);
+        packet[4] = toU8(middleScaled);
+        packet[5] = toU8(ringScaled);
+        packet[6] = toU8(pinkyScaled);
         packet[7] = toU8(wrist);
 
-        // XOR checksum
         uint8_t checksum = 0;
         for (int i = 0; i < 8; i++) {
             checksum ^= packet[i];
@@ -339,8 +507,9 @@ class AvatarHandApp : public OVRFW::XrApp {
         }
     }
 
-    void Render(const OVRFW::ovrApplFrameIn& /*in*/, OVRFW::ovrRendererOutput& /*out*/) override {
-        // Passthrough only — nothing to render
+    void Render(const OVRFW::ovrApplFrameIn& in, OVRFW::ovrRendererOutput& out) override {
+        handRenderer_.Render(out.Surfaces);
+        ui_.Render(in, out);
     }
 
     void PreProjectionAddLayer(
@@ -357,6 +526,9 @@ class AvatarHandApp : public OVRFW::XrApp {
     }
 
     void SessionEnd() override {
+        handRenderer_.Shutdown();
+        ui_.Shutdown();
+
         if (handTracker_ != XR_NULL_HANDLE && xrDestroyHandTrackerEXT_) {
             xrDestroyHandTrackerEXT_(handTracker_);
             handTracker_ = XR_NULL_HANDLE;
@@ -385,7 +557,31 @@ class AvatarHandApp : public OVRFW::XrApp {
     PFN_xrCreateHandTrackerEXT xrCreateHandTrackerEXT_ = nullptr;
     PFN_xrDestroyHandTrackerEXT xrDestroyHandTrackerEXT_ = nullptr;
     PFN_xrLocateHandJointsEXT xrLocateHandJointsEXT_ = nullptr;
+    PFN_xrGetHandMeshFB xrGetHandMeshFB_ = nullptr;
     XrHandTrackerEXT handTracker_ = XR_NULL_HANDLE;
+
+    // Hand mesh storage
+    XrHandTrackingMeshFB mesh_{XR_TYPE_HAND_TRACKING_MESH_FB};
+    XrPosef meshBindPoses_[XR_HAND_JOINT_COUNT_EXT];
+    XrHandJointEXT meshParentJoints_[XR_HAND_JOINT_COUNT_EXT];
+    float meshRadii_[XR_HAND_JOINT_COUNT_EXT];
+    std::vector<XrVector3f> meshVertexPositions_;
+    std::vector<XrVector3f> meshVertexNormals_;
+    std::vector<XrVector2f> meshVertexUVs_;
+    std::vector<XrVector4sFB> meshVertexBlendIndices_;
+    std::vector<XrVector4f> meshVertexBlendWeights_;
+    std::vector<int16_t> meshIndices_;
+
+    // Hand renderer
+    OVRFW::HandRenderer handRenderer_;
+
+    // TinyUI + debug panel
+    OVRFW::TinyUI ui_;
+    OVRFW::VRMenuObject* statusLabel_ = nullptr;
+    OVRFW::VRMenuObject* valuesLabel_ = nullptr;
+    OVRFW::VRMenuObject* connectToggle_ = nullptr;
+    bool connected_ = true;
+    bool lastPinch_ = false;
 
     // Passthrough
     PFN_xrCreatePassthroughFB xrCreatePassthroughFB_ = nullptr;
@@ -406,6 +602,9 @@ class AvatarHandApp : public OVRFW::XrApp {
     // Diagnostics
     float diagAccum_ = 0.0f;
     uint32_t packetsSent_ = 0;
+    float hzAccum_ = 0.0f;
+    uint32_t lastPacketCount_ = 0;
+    uint32_t lastHz_ = 0;
 };
 
 ENTRY_POINT(AvatarHandApp)
