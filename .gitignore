@@ -1,0 +1,19 @@
+# Gradle
+.gradle/
+build/
+local.properties
+
+# Android NDK
+.cxx/
+.externalNativeBuild/
+
+# IDE
+.idea/
+*.iml
+
+# APKs
+*.apk
+*.aab
+
+# OS
+.DS_Store

@@ -1,0 +1,3 @@
+[submodule "deps/Meta-OpenXR-SDK"]
+	path = deps/Meta-OpenXR-SDK
+	url = git@github.com:meta-quest/Meta-OpenXR-SDK.git
